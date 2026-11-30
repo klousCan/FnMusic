@@ -423,7 +423,7 @@ impl MusicApp {
             .resizable(false)
             .movable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size(Vec2::new(536.0, 380.0))
+            .fixed_size(Vec2::new(536.0, 405.0))
             .frame(
                 Frame::window(&ctx.style())
                     .corner_radius(18)
@@ -508,31 +508,32 @@ impl MusicApp {
                         }
                     }
                 });
-                ui.add_space(12.0);
-                if ui
-                    .checkbox(
-                        &mut self.preferences.spectrum_in_lyrics,
-                        "在歌词详情背景显示频谱",
-                    )
-                    .changed()
-                {
-                    self.save_preferences();
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let rect = ui
-                        .allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover())
-                        .0;
-                    icons::glyph(
-                        ui,
-                        rect.center(),
-                        Icon::Check,
-                        ui.visuals().weak_text_color(),
-                    );
+                ui.add_space(14.0);
+                Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        if widgets::action(
+                            ui,
+                            Icon::Spectrum,
+                            "歌词背景频谱",
+                            Some("播放栏频谱开启时生效"),
+                            widgets::Row::Toggle(self.preferences.spectrum_in_lyrics),
+                        )
+                        .clicked()
+                        {
+                            self.preferences.spectrum_in_lyrics =
+                                !self.preferences.spectrum_in_lyrics;
+                            self.save_preferences();
+                        }
+                    });
+                ui.add_space(5.0);
+                ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("修改立即生效，并自动保存到下次启动")
+                        RichText::new("设置即时生效并自动保存")
                             .size(12.0)
-                            .weak(),
+                            .color(widgets::secondary_text(ui)),
                     );
                 });
             });
@@ -2477,6 +2478,12 @@ impl MusicApp {
             self.locate_current(ui.ctx());
             ui.close_menu();
         }
+        widgets::submenu(ui, Icon::Repeat, "循环播放", |ui| {
+            if let Some(mode) = self.repeat_choices(ui) {
+                self.set_repeat(mode);
+                ui.close_menu();
+            }
+        });
         let enabled = self.queue.clear_after_playback;
         if widgets::action(
             ui,
@@ -2489,7 +2496,7 @@ impl MusicApp {
         {
             self.queue.clear_after_playback = !enabled;
             if self.queue.clear_after_playback {
-                self.queue.repeat = Repeat::Off;
+                self.set_repeat(Repeat::Off);
             }
             self.dirty = true;
         }
@@ -4051,17 +4058,62 @@ impl MusicApp {
             self.next_track(false);
         }
         let (icon, label) = match self.queue.repeat {
-            Repeat::Off => (Icon::Repeat, "循环已关闭"),
-            Repeat::All => (Icon::Repeat, "全部循环"),
-            Repeat::One => (Icon::RepeatOne, "单曲循环"),
+            Repeat::Off => (Icon::Repeat, "循环播放 · 已关闭"),
+            Repeat::All => (Icon::Repeat, "循环播放 · 列表循环"),
+            Repeat::One => (Icon::RepeatOne, "循环播放 · 单曲循环"),
         };
-        if icons::small(ui, icon, label, self.queue.repeat != Repeat::Off).clicked() {
-            self.queue.repeat = self.queue.repeat.cycle();
-            if self.queue.repeat != Repeat::Off {
-                self.queue.clear_after_playback = false;
-            }
-            self.dirty = true;
+        let button = icons::small(ui, icon, label, self.queue.repeat != Repeat::Off);
+        let popup = button.id.with("repeat-options");
+        if button.clicked() {
+            ui.memory_mut(|memory| memory.toggle_popup(popup));
         }
+        if let Some(Some(mode)) = egui::popup::popup_above_or_below_widget(
+            ui,
+            popup,
+            &button,
+            egui::AboveOrBelow::Above,
+            egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| self.repeat_choices(ui),
+        ) {
+            self.set_repeat(mode);
+            ui.memory_mut(|memory| memory.close_popup());
+        }
+    }
+
+    fn repeat_choices(&self, ui: &mut egui::Ui) -> Option<Repeat> {
+        widgets::menu(ui, "循环播放");
+        let mut selected = None;
+        for (mode, icon, label) in [
+            (Repeat::Off, Icon::Play, "关闭循环"),
+            (Repeat::All, Icon::Repeat, "列表循环"),
+            (Repeat::One, Icon::RepeatOne, "单曲循环"),
+        ] {
+            if widgets::action(
+                ui,
+                icon,
+                label,
+                None,
+                widgets::Row::Selected(self.queue.repeat == mode),
+            )
+            .clicked()
+            {
+                selected = Some(mode);
+            }
+        }
+        selected
+    }
+
+    fn set_repeat(&mut self, mode: Repeat) {
+        if self.queue.repeat == mode {
+            return;
+        }
+        self.cancel_preload();
+        self.queue.repeat = mode;
+        self.preload_failed = None;
+        if mode != Repeat::Off {
+            self.queue.clear_after_playback = false;
+        }
+        self.dirty = true;
     }
 
     fn player_accessories(&mut self, ui: &mut egui::Ui) {
