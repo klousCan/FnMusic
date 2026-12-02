@@ -5,6 +5,7 @@ mod desktop;
 mod experience;
 mod icons;
 mod media;
+mod mini_player;
 mod motion;
 mod notifications;
 mod oauth;

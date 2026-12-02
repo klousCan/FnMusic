@@ -64,6 +64,26 @@ pub enum TrackTransition {
     Crossfade,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MiniPlayerPreferences {
+    pub visible: bool,
+    pub show_lyrics: bool,
+    pub always_on_top: bool,
+    pub position: Option<[i32; 2]>,
+}
+
+impl Default for MiniPlayerPreferences {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            show_lyrics: true,
+            always_on_top: false,
+            position: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -72,6 +92,7 @@ pub struct Preferences {
     pub spectrum_in_lyrics: bool,
     pub track_transition: TrackTransition,
     pub skip_failed_tracks: bool,
+    pub mini_player: MiniPlayerPreferences,
     pub animation_mode: AnimationMode,
     pub close_to_tray: bool,
     pub color_mode: ColorMode,
@@ -86,6 +107,7 @@ impl Default for Preferences {
             spectrum_in_lyrics: false,
             track_transition: TrackTransition::Off,
             skip_failed_tracks: false,
+            mini_player: MiniPlayerPreferences::default(),
             animation_mode: AnimationMode::On,
             close_to_tray: true,
             color_mode: ColorMode::System,

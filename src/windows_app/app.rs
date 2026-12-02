@@ -25,6 +25,7 @@ use super::{
     experience::{LyricFollow, SleepTimer},
     icons::{self, Icon},
     media::{Media, MediaEvent},
+    mini_player,
     notifications::{Action as TipAction, Notifications},
     oauth::{Broker, Hooks},
     track_table::{Column, Table},
@@ -220,6 +221,7 @@ pub struct MusicApp {
     preferences: Preferences,
     last_system_theme: Option<egui::Theme>,
     appearance_open: bool,
+    mini_player: mini_player::Window,
     failed_tracks: HashMap<String, FailedTrack>,
     failed_in_sequence: HashSet<String>,
     failures_open: bool,
@@ -299,6 +301,7 @@ pub struct MusicApp {
 impl MusicApp {
     pub fn install_desktop(&mut self, hwnd: windows::Win32::Foundation::HWND) {
         let (desktop, errors) = Desktop::new(hwnd, self.events.ctx.clone(), self.close_to_tray);
+        desktop.set_mini_player(self.preferences.mini_player.visible);
         self.desktop = Some(desktop);
         if !errors.is_empty() {
             self.notifications.error(
@@ -771,6 +774,9 @@ impl MusicApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Command::ClosePreference => self.set_close_preference(!self.close_to_tray),
+            Command::MiniPlayer => {
+                self.set_mini_player_visible(!self.preferences.mini_player.visible)
+            }
             _ if self.session.is_none() => {}
             Command::Toggle => self.toggle_playing(),
             Command::Play if !self.playing => self.toggle_playing(),
@@ -832,6 +838,81 @@ impl MusicApp {
         }
         // Also wakes a hidden idle window when another process signals activation.
         ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn set_mini_player_visible(&mut self, visible: bool) {
+        self.preferences.mini_player.visible = visible;
+        if !visible {
+            self.mini_player = mini_player::Window::default();
+        }
+        if let Some(desktop) = &self.desktop {
+            desktop.set_mini_player(visible);
+        }
+        self.save_preferences();
+    }
+
+    fn show_mini_player(&mut self, ctx: &egui::Context) {
+        if !self.preferences.mini_player.visible || self.exiting {
+            return;
+        }
+        if self.session.is_none() {
+            self.mini_player = mini_player::Window::default();
+            return;
+        }
+        let track = self.queue.current().cloned();
+        let cover = track
+            .as_ref()
+            .and_then(|track| self.cover(&track.cover))
+            .cloned();
+        let cover_color = track
+            .as_ref()
+            .and_then(|track| match self.covers.get(&track.cover) {
+                Some(Cover::Ready(_, _, color, _)) => Some(*color),
+                _ => None,
+            });
+        let lyric = playback::active_lyric(&self.lyrics, self.queue.position_ms)
+            .and_then(|index| self.lyrics.get(index))
+            .map(|line| line.text.trim())
+            .filter(|text| !text.is_empty());
+        let (action, position) = self.mini_player.show(
+            ctx,
+            self.preferences.mini_player,
+            mini_player::NowPlaying {
+                track: track.as_ref(),
+                cover: cover.as_ref(),
+                cover_color,
+                playing: self.playing,
+                lyric,
+            },
+        );
+        if let Some(position) = position {
+            self.preferences.mini_player.position = Some(position);
+            self.save_preferences();
+        }
+        if let Some(action) = action {
+            match action {
+                mini_player::Action::Previous => self.previous_track(),
+                mini_player::Action::TogglePlayback => self.toggle_playing(),
+                mini_player::Action::Next => self.next_track(false),
+                mini_player::Action::OpenDetails => {
+                    self.lyrics_detail = true;
+                    self.last_lyric = None;
+                    self.system_command(Command::Show, ctx);
+                }
+                mini_player::Action::ToggleLyrics => {
+                    self.preferences.mini_player.show_lyrics =
+                        !self.preferences.mini_player.show_lyrics;
+                    self.save_preferences();
+                }
+                mini_player::Action::ToggleTopmost => {
+                    self.preferences.mini_player.always_on_top =
+                        !self.preferences.mini_player.always_on_top;
+                    self.save_preferences();
+                }
+                mini_player::Action::Hide => self.set_mini_player_visible(false),
+            }
+            ctx.request_repaint();
+        }
     }
 
     fn account_menu(&mut self, ui: &mut egui::Ui, compact: bool) {
@@ -945,6 +1026,18 @@ impl MusicApp {
                     ui.close_menu();
                 }
             });
+            if widgets::action(
+                ui,
+                Icon::Monitor,
+                "桌面播放精灵",
+                None,
+                widgets::Row::Toggle(self.preferences.mini_player.visible),
+            )
+            .clicked()
+            {
+                self.set_mini_player_visible(!self.preferences.mini_player.visible);
+                ui.close_menu();
+            }
             self.sleep_menu(ui);
             ui.separator();
             let update_description = if self.update.phase == UpdatePhase::Checking {
@@ -1113,6 +1206,7 @@ impl MusicApp {
             preferences: preferences.clone(),
             last_system_theme: None,
             appearance_open: false,
+            mini_player: mini_player::Window::default(),
             failed_tracks: HashMap::new(),
             failed_in_sequence: HashSet::new(),
             failures_open: false,
@@ -5050,6 +5144,7 @@ impl eframe::App for MusicApp {
         self.check_daily_date(ctx);
         self.update_media();
         self.update_desktop(ctx);
+        self.show_mini_player(ctx);
         self.title_bar(ctx);
         self.appearance_window(ctx);
         self.failures_window(ctx);

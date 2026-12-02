@@ -183,15 +183,16 @@ pub enum Command {
     Next,
     Seek(u64),
     ClosePreference,
+    MiniPlayer,
     Exit,
 }
 
-struct BackgroundWake {
+pub(super) struct BackgroundWake {
     stop: mpsc::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl BackgroundWake {
-    fn new(hwnd: HWND) -> std::io::Result<Self> {
+    pub(super) fn new(hwnd: HWND) -> std::io::Result<Self> {
         let address = hwnd.0 as isize;
         let (stop, receive) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -282,17 +283,25 @@ impl WindowCorners {
                 return;
             }
             let diameter = (28 * dpi / 96) as i32;
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-            if region.0.is_null() {
-                return;
-            }
-            // Windows owns the region after a successful SetWindowRgn call.
-            if SetWindowRgn(self.hwnd, Some(region), true) != 0 {
+            if set_rounded_region(self.hwnd, width, height, diameter) {
                 self.last = Some(state);
-            } else {
-                let _ = DeleteObject(HGDIOBJ(region.0));
             }
         }
+    }
+}
+
+pub(super) fn set_rounded_region(hwnd: HWND, width: i32, height: i32, diameter: i32) -> bool {
+    unsafe {
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        if region.0.is_null() {
+            return false;
+        }
+        // Windows owns the region after a successful SetWindowRgn call.
+        if SetWindowRgn(hwnd, Some(region), true) != 0 {
+            return true;
+        }
+        let _ = DeleteObject(HGDIOBJ(region.0));
+        false
     }
 }
 
@@ -304,6 +313,7 @@ pub struct Desktop {
     previous: MenuItem,
     next: MenuItem,
     background: CheckMenuItem,
+    mini_player: CheckMenuItem,
     controls: Option<Controls>,
     receiver: mpsc::Receiver<Command>,
     last: Option<(Option<Track>, bool, bool, bool)>,
@@ -318,6 +328,7 @@ impl Desktop {
         let previous = MenuItem::new("上一首", false, None);
         let next = MenuItem::new("下一首", false, None);
         let background = CheckMenuItem::new("关闭窗口后继续播放", true, close_to_tray, None);
+        let mini_player = CheckMenuItem::new("桌面播放精灵", true, false, None);
         let exit = MenuItem::new("退出飞牛音乐", true, None);
         let mut errors = Vec::new();
         let background_wake = match BackgroundWake::new(hwnd) {
@@ -334,6 +345,7 @@ impl Desktop {
             &previous,
             &next,
             &PredefinedMenuItem::separator(),
+            &mini_player,
             &background,
             &exit,
         ]);
@@ -362,6 +374,7 @@ impl Desktop {
             previous.id().clone(),
             next.id().clone(),
             background.id().clone(),
+            mini_player.id().clone(),
             exit.id().clone(),
         ];
         let sender = send.clone();
@@ -378,6 +391,8 @@ impl Desktop {
             } else if event.id == ids[4] {
                 Command::ClosePreference
             } else if event.id == ids[5] {
+                Command::MiniPlayer
+            } else if event.id == ids[6] {
                 Command::Exit
             } else {
                 return;
@@ -419,6 +434,7 @@ impl Desktop {
                 previous,
                 next,
                 background,
+                mini_player,
                 controls,
                 receiver,
                 last: None,
@@ -432,6 +448,9 @@ impl Desktop {
     }
     pub fn has_tray(&self) -> bool {
         self.tray.is_some() && self.wake.is_some()
+    }
+    pub fn set_mini_player(&self, visible: bool) {
+        self.mini_player.set_checked(visible);
     }
     pub fn sync(
         &mut self,
