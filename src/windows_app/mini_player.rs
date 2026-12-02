@@ -1,4 +1,8 @@
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
     self, Color32, FontId, Rect, Sense, Stroke, StrokeKind, TextureHandle, pos2, vec2,
@@ -6,23 +10,34 @@ use eframe::egui::{
 use fnmusic::library::Track;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
             MONITORINFO, MonitorFromPoint,
         },
+        System::Threading::GetCurrentThreadId,
         UI::{
             HiDpi::{GetDpiForSystem, GetDpiForWindow},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
+            },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, FindWindowW, GA_ROOT,
-                GetAncestor, GetClientRect, GetCursorPos, GetWindowRect, GetWindowThreadProcessId,
-                HTCAPTION, MF_CHECKED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                TrackPopupMenu, WM_LBUTTONDOWN, WM_NCDESTROY, WM_NCLBUTTONDOWN, WindowFromPoint,
+                AppendMenuW, CreatePopupMenu, DestroyMenu, EnumThreadWindows, GA_ROOT, GWL_EXSTYLE,
+                GWL_STYLE, GetAncestor, GetClientRect, GetCursorPos, GetPropW, GetSystemMetrics,
+                GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+                IsWindowVisible, KillTimer, MA_NOACTIVATE, MF_CHECKED, MF_STRING, RemovePropW,
+                SM_SWAPBUTTON, STYLESTRUCT, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetPropW, SetTimer, SetWindowLongPtrW,
+                SetWindowPos, SetWindowTextW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, TrackPopupMenu, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+                WM_STYLECHANGING, WM_TIMER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WindowFromPoint,
             },
         },
     },
-    core::{PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 use super::{
@@ -38,8 +53,21 @@ const HEIGHT: f32 = 56.0;
 const CORNER_RADIUS: u8 = 11;
 const PLAY_CENTER_FROM_RIGHT: f32 = 98.0;
 const DRAG_SUBCLASS_ID: usize = 1;
+const DRAG_TIMER_ID: usize = 0x464e;
 const TITLE: &str = "桌面播放精灵 · 飞牛音乐";
 const TITLE_WIDE: PCWSTR = w!("桌面播放精灵 · 飞牛音乐");
+const MINI_PLAYER_MARKER: PCWSTR = w!("FnMusic.MiniPlayer");
+static ICON: OnceLock<Option<Arc<egui::IconData>>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct Drag {
+    hwnd: HWND,
+    offset: POINT,
+}
+
+thread_local! {
+    static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+}
 
 pub enum Action {
     Previous,
@@ -76,11 +104,12 @@ impl Window {
     ) -> (Option<Action>, Option<[i32; 2]>) {
         let lyric = now.lyric.filter(|_| preferences.show_lyrics);
         let size = vec2(WIDTH, HEIGHT);
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_decorations(false)
             .with_resizable(false)
             .with_active(false)
+            .with_visible(false)
             .with_taskbar(false)
             .with_inner_size(size)
             .with_window_level(if preferences.always_on_top {
@@ -88,6 +117,9 @@ impl Window {
             } else {
                 egui::WindowLevel::Normal
             });
+        if let Some(icon) = ICON.get_or_init(|| icons::window_icon().map(Arc::new)) {
+            builder = builder.with_icon(icon.clone());
+        }
         let (mut action, position, open_menu) = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("fnmusic-mini-player"),
             builder,
@@ -102,13 +134,15 @@ impl Window {
                 let position = self.place(ctx, viewport.outer_rect, preferences.position, size);
                 let action = egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| card(ui, &now, lyric, self.drag_window.is_some()))
+                    .show(ctx, |ui| card(ui, &now, lyric))
                     .inner;
                 let open_menu = ctx.input(|input| input.pointer.secondary_clicked());
                 (action, position, open_menu)
             },
         );
-        self.configure_native_window();
+        if !matches!(action, Some(Action::Hide)) {
+            self.configure_native_window();
+        }
         if open_menu {
             action = native_menu(preferences);
         }
@@ -117,19 +151,52 @@ impl Window {
 
     fn configure_native_window(&mut self) {
         let mut rect = RECT::default();
-        let Ok(hwnd) = (unsafe { FindWindowW(None, TITLE_WIDE) }) else {
+        let Some(hwnd) = native_window() else {
             return;
         };
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != std::process::id() || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
             return;
+        }
+        unsafe {
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let tool = (current | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize)
+                & !(WS_EX_APPWINDOW.0 as isize);
+            let frame = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let frameless = frame & !(WS_CAPTION.0 as isize);
+            if frame != frameless {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, frameless);
+            }
+            if current != tool {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, tool);
+            }
+            if current != tool || frame != frameless {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                );
+            }
         }
         if self.drag_window != Some(hwnd) {
             self.drag_window =
                 unsafe { SetWindowSubclass(hwnd, Some(drag_subclass), DRAG_SUBCLASS_ID, 0) }
                     .as_bool()
                     .then_some(hwnd);
+        }
+        if self.drag_window == Some(hwnd) {
+            unsafe {
+                // The title identifies the hidden window on creation. Use a window property
+                // once it has been found so Shell has no caption to show as a tooltip.
+                if GetPropW(hwnd, MINI_PLAYER_MARKER).is_invalid()
+                    && SetPropW(hwnd, MINI_PLAYER_MARKER, Some(HANDLE(hwnd.0))).is_ok()
+                {
+                    let _ = SetWindowTextW(hwnd, w!(""));
+                }
+            }
         }
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
@@ -141,6 +208,10 @@ impl Window {
                 self.rounded = Some(geometry);
             }
         }
+        // Show after setting the tool-window style so Shell never sees an ordinary app window.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
     }
 
     fn place(
@@ -150,6 +221,9 @@ impl Window {
         saved: Option<[i32; 2]>,
         size: egui::Vec2,
     ) -> Option<[i32; 2]> {
+        if DRAG.get().is_some() {
+            return None;
+        }
         let scale = ctx.pixels_per_point();
         let Some(outer) = outer else { return None };
         let current = [
@@ -193,6 +267,31 @@ impl Window {
     }
 }
 
+fn native_window() -> Option<HWND> {
+    unsafe extern "system" fn match_title(hwnd: HWND, result: LPARAM) -> BOOL {
+        let mut title = [0u16; 64];
+        let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+        if !unsafe { GetPropW(hwnd, MINI_PLAYER_MARKER) }.is_invalid()
+            || title.get(..len) == Some(unsafe { TITLE_WIDE.as_wide() })
+        {
+            // EnumThreadWindows invokes this callback synchronously.
+            unsafe { *(result.0 as *mut HWND) = hwnd };
+            return false.into();
+        }
+        true.into()
+    }
+
+    let mut hwnd = HWND::default();
+    let _ = unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(match_title),
+            LPARAM(std::ptr::from_mut(&mut hwnd) as isize),
+        )
+    };
+    (!hwnd.is_invalid()).then_some(hwnd)
+}
+
 fn song_area(rect: Rect) -> Rect {
     Rect::from_min_max(
         pos2(rect.left() + 14.0, rect.center().y - 18.0),
@@ -211,6 +310,18 @@ unsafe extern "system" fn drag_subclass(
     subclass: usize,
     _: usize,
 ) -> LRESULT {
+    if message == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if message == WM_ERASEBKGND {
+        // The card paints its entire surface. Skip Windows' background erase to avoid a flash.
+        return LRESULT(1);
+    }
+    if message == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 && lparam.0 != 0 {
+        // winit keeps WS_CAPTION for regular frameless windows so they can Aero Snap.
+        // The mini player moves itself, and must stay caption-free on style refreshes.
+        unsafe { (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0 };
+    }
     if message == WM_LBUTTONDOWN {
         let mut point = POINT {
             x: (lparam.0 as u16 as i16) as i32,
@@ -229,22 +340,71 @@ unsafe extern "system" fn drag_subclass(
             if song_area(rect).contains(position)
                 && unsafe { ClientToScreen(hwnd, &mut point) }.as_bool()
             {
-                // Start the Windows move loop at the original press, before egui's drag threshold.
-                let screen = u32::from(point.x as u16) | (u32::from(point.y as u16) << 16);
-                return unsafe {
-                    DefWindowProcW(
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                    let _ = unsafe { SetCapture(hwnd) };
+                    DRAG.set(Some(Drag {
                         hwnd,
-                        WM_NCLBUTTONDOWN,
-                        WPARAM(HTCAPTION as usize),
-                        LPARAM(screen as isize),
-                    )
-                };
+                        offset: POINT {
+                            x: point.x - rect.left,
+                            y: point.y - rect.top,
+                        },
+                    }));
+                    // Also sample the cursor in case it outruns the non-activating window.
+                    unsafe { SetTimer(Some(hwnd), DRAG_TIMER_ID, 15, None) };
+                    return LRESULT(0);
+                }
             }
         }
+    } else if message == WM_MOUSEMOVE || (message == WM_TIMER && wparam.0 == DRAG_TIMER_ID) {
+        if let Some(drag) = DRAG.get().filter(|drag| drag.hwnd == hwnd) {
+            let primary_button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
+                VK_LBUTTON
+            } else {
+                VK_RBUTTON
+            };
+            if unsafe { GetAsyncKeyState(i32::from(primary_button.0)) } >= 0 {
+                end_drag(hwnd);
+            } else {
+                let mut cursor = POINT::default();
+                if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            cursor.x - drag.offset.x,
+                            cursor.y - drag.offset.y,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                        )
+                    };
+                }
+            }
+            return LRESULT(0);
+        }
+    } else if matches!(message, WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE) {
+        if end_drag(hwnd) && message == WM_LBUTTONUP {
+            return LRESULT(0);
+        }
     } else if message == WM_NCDESTROY {
+        end_drag(hwnd);
+        let _ = unsafe { RemovePropW(hwnd, MINI_PLAYER_MARKER) };
         let _ = unsafe { RemoveWindowSubclass(hwnd, Some(drag_subclass), subclass) };
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+fn end_drag(hwnd: HWND) -> bool {
+    if DRAG.get().is_none_or(|drag| drag.hwnd != hwnd) {
+        return false;
+    }
+    DRAG.set(None);
+    let _ = unsafe { KillTimer(Some(hwnd), DRAG_TIMER_ID) };
+    if unsafe { GetCapture() } == hwnd {
+        let _ = unsafe { ReleaseCapture() };
+    }
+    true
 }
 
 fn native_menu(preferences: MiniPlayerPreferences) -> Option<Action> {
@@ -352,12 +512,7 @@ fn restore_position(
     ])
 }
 
-fn card(
-    ui: &mut egui::Ui,
-    now: &NowPlaying<'_>,
-    lyric: Option<&str>,
-    native_drag: bool,
-) -> Option<Action> {
+fn card(ui: &mut egui::Ui, now: &NowPlaying<'_>, lyric: Option<&str>) -> Option<Action> {
     let bounds = ui.max_rect();
     let rect = bounds.shrink(0.5);
     let visuals = ui.visuals();
@@ -415,17 +570,13 @@ fn card(
         },
     );
     let cover = ui.interact(cover_rect, ui.id().with("cover"), Sense::click());
-    let drag = ui.interact(song, ui.id().with("drag"), Sense::click_and_drag());
-    if !native_drag && drag.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-    }
+    let drag = ui.interact(song, ui.id().with("drag"), Sense::hover());
     let mut action = None;
     if cover.double_clicked() && now.track.is_some() {
         action = Some(Action::OpenDetails);
     }
-    drag.on_hover_cursor(egui::CursorIcon::Grab)
-        .on_hover_text("拖动移动 · 右键设置");
-    for (offset, icon, tooltip, command) in [
+    drag.on_hover_cursor(egui::CursorIcon::Grab);
+    for (offset, icon, name, command) in [
         (-27.0, Icon::Previous, "上一首", Action::Previous),
         (
             0.0,
@@ -439,11 +590,15 @@ fn card(
         let bounds = Rect::from_center_size(center, vec2(26.0, 32.0));
         let response = ui
             .add_enabled_ui(now.track.is_some(), |ui| {
-                ui.interact(bounds, ui.id().with(tooltip), Sense::click())
+                ui.interact(
+                    bounds,
+                    ui.id().with(("transport", offset as i32)),
+                    Sense::click(),
+                )
             })
             .inner;
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, now.track.is_some(), tooltip)
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, now.track.is_some(), name)
         });
         let tint = if offset == 0.0 && now.track.is_some() {
             let fill = if response.hovered() {
@@ -461,7 +616,7 @@ fn card(
             secondary.gamma_multiply(0.55)
         };
         icons::glyph(ui, center, icon, tint);
-        if response.on_hover_text(tooltip).clicked() {
+        if response.clicked() {
             action = Some(command);
         }
     }
@@ -497,7 +652,9 @@ mod tests {
         use windows::Win32::{
             Foundation::{HWND, LPARAM, WPARAM},
             Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, HGDIOBJ, PtInRegion},
-            UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible, PostMessageW, WM_CLOSE},
+            UI::WindowsAndMessaging::{
+                ICON_SMALL, PostMessageW, SendMessageW, WM_CLOSE, WM_GETICON,
+            },
         };
         use winit::platform::windows::EventLoopBuilderExtWindows as _;
 
@@ -534,7 +691,7 @@ mod tests {
                         self.stage = 3;
                     }
                 }
-                let card = unsafe { FindWindowW(None, TITLE_WIDE) }.ok();
+                let card = native_window();
                 match self.stage {
                     0 if card.is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() }) => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -545,6 +702,41 @@ mod tests {
                         assert!(unsafe { IsWindowVisible(card).as_bool() });
                         assert_eq!(self.mini.drag_window, Some(card));
                         unsafe {
+                            assert_eq!(
+                                windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(card),
+                                0
+                            );
+                            let style = GetWindowLongPtrW(card, GWL_EXSTYLE) as u32;
+                            assert_ne!(style & WS_EX_TOOLWINDOW.0, 0);
+                            assert_ne!(style & WS_EX_NOACTIVATE.0, 0);
+                            assert_eq!(style & WS_EX_APPWINDOW.0, 0);
+                            assert_eq!(
+                                SendMessageW(card, WM_MOUSEACTIVATE, None, None).0,
+                                MA_NOACTIVATE as isize
+                            );
+                            assert_eq!(SendMessageW(card, WM_ERASEBKGND, None, None).0, 1);
+                            let mut client = RECT::default();
+                            GetClientRect(card, &mut client).unwrap();
+                            let x = (client.right / 5) as u16;
+                            let y = (client.bottom / 2) as u16;
+                            let click = LPARAM((u32::from(x) | (u32::from(y) << 16)) as isize);
+                            SendMessageW(card, WM_LBUTTONDOWN, None, Some(click));
+                            assert!(DRAG.get().is_some_and(|drag| drag.hwnd == card));
+                            let frame_style = GetWindowLongPtrW(card, GWL_STYLE);
+                            SetWindowLongPtrW(card, GWL_STYLE, frame_style | WS_CAPTION.0 as isize);
+                            assert_eq!(GetWindowLongPtrW(card, GWL_STYLE) as u32 & WS_CAPTION.0, 0);
+                            SendMessageW(card, WM_LBUTTONUP, None, Some(click));
+                            assert!(DRAG.get().is_none());
+                            assert_ne!(
+                                SendMessageW(
+                                    card,
+                                    WM_GETICON,
+                                    Some(WPARAM(ICON_SMALL as usize)),
+                                    None,
+                                )
+                                .0,
+                                0
+                            );
                             let region = CreateRectRgn(0, 0, 0, 0);
                             GetWindowRgn(card, region);
                             let corner_is_clipped = !PtInRegion(region, 0, 0).as_bool();
